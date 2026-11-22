@@ -9,10 +9,6 @@
 
 #define _THIS SDL_AudioDevice *this
 
-#define MI_AUDIO_SAMPLE_PER_FRAME   768
-#define FUDGE_TICKS                 10
-#define FREQ                        44100
-#define CHANNELS                    2
 #define MAX_VOLUME          20
 #define MIN_RAW_VALUE       -60
 #define MAX_RAW_VALUE       30
@@ -24,7 +20,6 @@
 
 struct SDL_PrivateAudioData {
     int mixlen;
-    int audio_fd;
     uint8_t *mixbuf;
 };
 

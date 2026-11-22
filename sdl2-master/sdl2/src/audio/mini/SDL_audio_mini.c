@@ -26,7 +26,6 @@
 #include "mi_common_datatype.h"
 #include "mi_ao.h"
 
-#include "../../video/mini/SDL_video_mini.h"
 #include "SDL_audio_mini.h"
 
 static int cur_volume = 0;
@@ -34,6 +33,7 @@ static MI_AUDIO_Attr_t stSetAttr;
 static MI_AUDIO_Attr_t stGetAttr;
 static MI_AO_CHN AoChn = 0;
 static MI_AUDIO_DEV AoDevId = 0;
+static SDL_bool ao_in_use = SDL_FALSE;
 
 /* Read the numeric volume setting without depending on json-c. */
 static int MINI_ReadConfiguredVolume(void)
@@ -97,7 +97,10 @@ static int set_volume_raw(int value, int add)
         return 0;
     }
 
-    ioctl(fd, MI_AO_GETVOLUME, buf1);
+    if (ioctl(fd, MI_AO_GETVOLUME, buf1) < 0) {
+        close(fd);
+        return 0;
+    }
     prev_value = buf2[1];
 
     if (add) {
@@ -177,26 +180,55 @@ static void MINI_CloseDevice(_THIS)
 
     MI_AO_DisableChn(AoDevId, AoChn);
     MI_AO_Disable(AoDevId);
+    ao_in_use = SDL_FALSE;
+}
+
+/* Pick the closest sample rate the MI_AO hardware accepts. */
+static int MINI_NearestRate(int freq)
+{
+    static const int rates[] = { 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000 };
+    int best = rates[0];
+    size_t i;
+
+    for (i = 1; i < SDL_arraysize(rates); i++) {
+        if (SDL_abs(rates[i] - freq) < SDL_abs(best - freq)) {
+            best = rates[i];
+        }
+    }
+    return best;
 }
 
 static int MINI_OpenDevice(_THIS, void *handle, const char *devname, int iscapture)
 {
     MI_S32 miret = 0;
-    MI_S32 s32SetVolumeDb = 0;
-    MI_S32 s32GetVolumeDb = 0;
     MI_SYS_ChnPort_t stAoChn0OutputPort0;
+
+    if (iscapture) {
+        return SDL_SetError("Miyoo Mini: audio capture not supported");
+    }
+    if (ao_in_use) {
+        return SDL_SetError("Miyoo Mini: audio device already open");
+    }
 
     this->hidden = (struct SDL_PrivateAudioData *)SDL_malloc((sizeof * this->hidden));
     if(this->hidden == NULL) {
         return SDL_OutOfMemory();
     }
     SDL_zerop(this->hidden);
+    ao_in_use = SDL_TRUE;
 
-    this->hidden->mixlen = this->spec.samples * 2 * this->spec.channels;
+    /* Hardware only does S16 mono/stereo at fixed rates; SDL converts the rest. */
+    this->spec.format = AUDIO_S16SYS;
+    this->spec.channels = this->spec.channels >= 2 ? 2 : 1;
+    this->spec.freq = MINI_NearestRate(this->spec.freq);
+    SDL_CalculateAudioSpec(&this->spec);
+
+    this->hidden->mixlen = this->spec.size;
     this->hidden->mixbuf = (Uint8 *) SDL_malloc(this->hidden->mixlen);
     if(this->hidden->mixbuf == NULL) {
         return SDL_OutOfMemory();
     }
+    SDL_memset(this->hidden->mixbuf, this->spec.silence, this->hidden->mixlen);
 
     cur_volume = MINI_ReadConfiguredVolume();
 
@@ -207,33 +239,26 @@ static int MINI_OpenDevice(_THIS, void *handle, const char *devname, int iscaptu
     stSetAttr.u32ChnCnt = this->spec.channels;
     stSetAttr.eSoundmode = this->spec.channels == 2 ? E_MI_AUDIO_SOUND_MODE_STEREO : E_MI_AUDIO_SOUND_MODE_MONO;
     stSetAttr.eSamplerate = (MI_AUDIO_SampleRate_e)this->spec.freq;
-    //printf(PREFIX"Freq:%d, Sample:%d, Channels:%d\n", this->spec.freq, this->spec.samples, this->spec.channels);
     miret = MI_AO_SetPubAttr(AoDevId, &stSetAttr);
     if(miret != MI_SUCCESS) {
-        //printf(PREFIX"failed to set PubAttr\n");
-        return -1;
+        return SDL_SetError("MI_AO_SetPubAttr failed: 0x%x", (unsigned)miret);
     }
     miret = MI_AO_GetPubAttr(AoDevId, &stGetAttr);
     if(miret != MI_SUCCESS) {
-        //printf(PREFIX"failed to get PubAttr\n");
-        return -1;
+        return SDL_SetError("MI_AO_GetPubAttr failed: 0x%x", (unsigned)miret);
     }
     miret = MI_AO_Enable(AoDevId);
     if(miret != MI_SUCCESS) {
-        //printf(PREFIX"failed to enable AO\n");
-        return -1;
+        return SDL_SetError("MI_AO_Enable failed: 0x%x", (unsigned)miret);
     }
     miret = MI_AO_EnableChn(AoDevId, AoChn);
     if(miret != MI_SUCCESS) {
-        //printf(PREFIX"failed to enable Channel\n");
-        return -1;
+        return SDL_SetError("MI_AO_EnableChn failed: 0x%x", (unsigned)miret);
     }
-    miret = MI_AO_SetVolume(AoDevId, s32SetVolumeDb);
+    miret = MI_AO_SetVolume(AoDevId, 0);
     if(miret != MI_SUCCESS) {
-        //printf(PREFIX"failed to set Volume\n");
-        return -1;
+        return SDL_SetError("MI_AO_SetVolume failed: 0x%x", (unsigned)miret);
     }
-    MI_AO_GetVolume(AoDevId, &s32GetVolumeDb);
     stAoChn0OutputPort0.eModId = E_MI_MODULE_ID_AO;
     stAoChn0OutputPort0.u32DevId = AoDevId;
     stAoChn0OutputPort0.u32ChnId = AoChn;
@@ -245,15 +270,25 @@ static int MINI_OpenDevice(_THIS, void *handle, const char *devname, int iscaptu
 
 static void MINI_PlayDevice(_THIS)
 {
-    MI_AUDIO_Frame_t aoTestFrame;
+    MI_AUDIO_Frame_t aoFrame;
+    MI_S32 miret;
 
-    aoTestFrame.eBitwidth = stGetAttr.eBitwidth;
-    aoTestFrame.eSoundmode = stGetAttr.eSoundmode;
-    aoTestFrame.u32Len = this->hidden->mixlen;
-    aoTestFrame.apVirAddr[0] = this->hidden->mixbuf;
-    aoTestFrame.apVirAddr[1] = NULL;
-    MI_AO_SendFrame(AoDevId, AoChn, &aoTestFrame, 1);
-    usleep(((stSetAttr.u32PtNumPerFrm * 1000) / stSetAttr.eSamplerate - 10) * 1000);
+    SDL_zero(aoFrame);
+    aoFrame.eBitwidth = stGetAttr.eBitwidth;
+    aoFrame.eSoundmode = stGetAttr.eSoundmode;
+    aoFrame.u32Len = this->hidden->mixlen;
+    aoFrame.apVirAddr[0] = this->hidden->mixbuf;
+    aoFrame.apVirAddr[1] = NULL;
+
+    /* The hardware queue paces us: retry while it is full instead of sleeping
+       a guessed amount and silently dropping frames. */
+    for (;;) {
+        miret = MI_AO_SendFrame(AoDevId, AoChn, &aoFrame, 20);
+        if (miret != MI_AO_ERR_NOBUF || SDL_AtomicGet(&this->shutdown)) {
+            break;
+        }
+        SDL_Delay(1);
+    }
 }
 
 static uint8_t *MINI_GetDeviceBuf(_THIS)
