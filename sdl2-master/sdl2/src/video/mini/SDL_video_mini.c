@@ -745,7 +745,6 @@ int Mini_VideoInit(_THIS)
     mode.h = 272;
     mode.refresh_rate = 60;
     SDL_AddDisplayMode(&display, &mode);
-    SDL_AddVideoDisplay(&display, SDL_FALSE);
 
     FB_W = DEF_FB_W;
     FB_H = DEF_FB_H;
@@ -763,6 +762,18 @@ int Mini_VideoInit(_THIS)
             TMP_SIZE = (FB_W * FB_H * FB_BPP);
         }
     }
+
+    /* Desktop mode = real panel, so SDL_WINDOW_FULLSCREEN_DESKTOP and
+       SDL_GetDesktopDisplayMode() report a usable size instead of 0x0. */
+    SDL_zero(mode);
+    mode.format = SDL_PIXELFORMAT_ARGB8888;
+    mode.w = FB_W;
+    mode.h = FB_H;
+    mode.refresh_rate = 60;
+    SDL_AddDisplayMode(&display, &mode);
+    display.desktop_mode = mode;
+    display.current_mode = mode;
+    SDL_AddVideoDisplay(&display, SDL_FALSE);
 
     debug("%s, screen=%dx%d\n", __func__, FB_W, FB_H);
     if (Mini_InitGFX() < 0) return -1;
